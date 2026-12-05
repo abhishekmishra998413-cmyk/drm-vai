@@ -409,4 +409,10 @@ async def generate(
             return text
 
         except httpx.TimeoutException:
-            raise HTTPException(status_code=
+            raise HTTPException(status_code=504, detail="The AI provider took too long to respond.")
+        except httpx.HTTPError:
+            raise HTTPException(status_code=502, detail="Could not reach the AI provider.")
+        except HTTPException:
+            raise
+        except (KeyError, IndexError, TypeError, AttributeError):
+            raise HTTPException(status_code=502, detail="The AI provider returned an unexpected response.")
