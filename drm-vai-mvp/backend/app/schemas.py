@@ -13,13 +13,18 @@ class ChatMessage(BaseModel):
     content: str = Field("", max_length=30000)
 
 
-class GenerateRequest(BaseModel):
-    provider: str = Field(..., min_length=1)
+class ChatRequest(BaseModel):
     model: str = Field(..., min_length=1)
     messages: list[ChatMessage] = Field(..., min_length=1)
     attachments: list[Attachment] = Field(default_factory=list)
     mode: Literal["full", "quick", "notes_pdf", "paper", "youtube"] = "full"
 
 
-class GenerateResponse(BaseModel):
-    reply: str
+class ChatResponse(BaseModel):
+    answer: str
+    provider: str
+    model: str
+
+
+class ModelResponse(BaseModel):
+    models: list[str]
