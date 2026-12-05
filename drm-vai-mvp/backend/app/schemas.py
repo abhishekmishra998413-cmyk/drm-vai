@@ -25,6 +25,12 @@ class ChatResponse(BaseModel):
     provider: str
     model: str
 
+class ModelOption(BaseModel):
+    value: str
+    provider: str
+    model: str
+    label: str
+
 
 class ModelResponse(BaseModel):
-    models: list[str]
+    models: list[ModelOption]

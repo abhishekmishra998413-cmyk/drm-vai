@@ -4,21 +4,67 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Session } from '@supabase/supabase-js';
 import { supabase } from '@/lib/supabase';
 import {
+  buildYouTubeSearchUrl,
+  exportNotesToPdf,
+  filesToAttachments,
+  type StudyAttachment,
+  type StudyMode,
+} from '@/lib/vaiStudyHelper';
+import {
   AlertCircle,
   BookOpen,
   BrainCircuit,
+  FileDown,
   LogOut,
   Menu,
   MessageSquarePlus,
+  Paperclip,
   Send,
   ShieldCheck,
   Sparkles,
   X,
+  Youtube,
 } from 'lucide-react';
 
 type Chat = { id: string; title: string; updated_at: string };
 type Msg = { id?: string; role: 'user' | 'assistant'; content: string };
 type ModelOption = { value: string; provider: string; model: string; label: string };
+
+const STUDY_MODES: { value: StudyMode; label: string }[] = [
+  { value: 'full', label: 'Full Pack' },
+  { value: 'quick', label: 'Quick' },
+  { value: 'notes_pdf', label: 'Notes PDF' },
+  { value: 'paper', label: 'Paper' },
+  { value: 'youtube', label: 'YouTube' },
+];
+
+function extractYouTubeQueries(text: string): string[] {
+  const lines = String(text || '').split(/\r?\n/);
+  const queries: string[] = [];
+  const seen = new Set<string>();
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const match =
+      trimmed.match(/(?:youtube(?:\s+search)?(?:\s+query)?|query|search)\s*[:\-–]\s*(.+)$/i) ||
+      (trimmed.toLowerCase().includes('youtube') && trimmed.includes('`')
+        ? [null, trimmed.match(/`([^`]+)`/)?.[1] || '']
+        : null);
+    const candidate = (match?.[1] || '')
+      .replace(/^[`"'*_-]+|[`"'*_-]+$/g, '')
+      .split(/\s*\|\s*|\s+-\s+focus\b/i)[0]
+      .trim();
+    if (candidate.length >= 4 && candidate.length <= 120) {
+      const key = candidate.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        queries.push(candidate);
+      }
+    }
+    if (queries.length >= 10) break;
+  }
+  return queries;
+}
 
 function resolveApiBaseUrl(rawValue: string | undefined): { url: string; error: string } {
   const trimmed = (rawValue ?? '').trim().replace(/\/+$/, '');
@@ -31,17 +77,11 @@ function resolveApiBaseUrl(rawValue: string | undefined): { url: string; error: 
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return {
-        url: '',
-        error: 'NEXT_PUBLIC_API_BASE_URL must start with http:// or https://.',
-      };
+      return { url: '', error: 'NEXT_PUBLIC_API_BASE_URL must start with http:// or https://.' };
     }
     return { url: trimmed, error: '' };
   } catch {
-    return {
-      url: '',
-      error: 'NEXT_PUBLIC_API_BASE_URL is not a valid URL.',
-    };
+    return { url: '', error: 'NEXT_PUBLIC_API_BASE_URL is not a valid URL.' };
   }
 }
 
@@ -58,7 +98,6 @@ async function parseJsonPayload(response: Response, fallbackError: string): Prom
       payload = null;
     }
   }
-
   if (!response.ok) {
     const detail =
       (typeof payload?.detail === 'string' && payload.detail.trim()) ||
@@ -68,10 +107,7 @@ async function parseJsonPayload(response: Response, fallbackError: string): Prom
       `${fallbackError} (HTTP ${response.status}).`;
     throw new Error(detail);
   }
-
-  if (!payload) {
-    throw new Error('The backend returned an invalid response format.');
-  }
+  if (!payload) throw new Error('The backend returned an invalid response format.');
   return payload;
 }
 
@@ -91,7 +127,6 @@ function getErrorMessage(err: unknown, fallback: string): string {
   if (err instanceof Error && err.message.trim()) return err.message;
   return fallback;
 }
-
 export default function Home() {
   const [session, setSession] = useState<Session | null>(null);
   const [email, setEmail] = useState('');
@@ -103,6 +138,8 @@ export default function Home() {
   const [activeId, setActiveId] = useState('');
   const [messages, setMessages] = useState<Msg[]>([]);
   const [draft, setDraft] = useState('');
+  const [mode, setMode] = useState<StudyMode>('full');
+  const [attachments, setAttachments] = useState<StudyAttachment[]>([]);
   const [availableModels, setAvailableModels] = useState<ModelOption[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [model, setModel] = useState('');
@@ -110,6 +147,7 @@ export default function Home() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
 
   const activeIdRef = useRef('');
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const userId = session?.user?.id ?? '';
   const accessToken = session?.access_token ?? '';
   const apiConfig = useMemo(() => resolveApiBaseUrl(process.env.NEXT_PUBLIC_API_BASE_URL), []);
@@ -247,7 +285,25 @@ export default function Home() {
     activeIdRef.current = '';
     setActiveId('');
     setMessages([]);
+    setAttachments([]);
     setNotice('');
+  }
+
+  async function handleFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
+    try {
+      const converted = await filesToAttachments(e.target.files);
+      if (converted.length > 0) {
+        setAttachments((prev) => [...prev, ...converted].slice(0, 6));
+      }
+    } catch (err) {
+      setNotice(getErrorMessage(err, 'Could not read selected file.'));
+    } finally {
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  }
+
+  function removeAttachment(index: number) {
+    setAttachments((prev) => prev.filter((_, i) => i !== index));
   }
 
   async function authenticate(e: React.FormEvent) {
@@ -288,7 +344,8 @@ export default function Home() {
 
   async function sendMessage(e: React.FormEvent) {
     e.preventDefault();
-    if (!supabase || !session || !draft.trim() || sending) return;
+    if (!supabase || !session || sending) return;
+    if (!draft.trim() && attachments.length === 0) return;
 
     if (apiConfig.error) {
       setNotice(apiConfig.error);
@@ -300,12 +357,18 @@ export default function Home() {
       return;
     }
 
-    const userText = draft.trim();
+    const fileNamesLabel = attachments.map((a) => a.filename).join(', ');
+    const userText =
+      draft.trim() ||
+      `Analyze attached study material (${fileNamesLabel}) and provide weightage, subtopic notes, practice questions, and YouTube lecture queries.`;
+
     const currentChatId = activeIdRef.current;
     const previousMessages = messages;
+    const previousAttachments = attachments;
     const historyForApi = [...previousMessages, { role: 'user' as const, content: userText }];
 
     setDraft('');
+    setAttachments([]);
     setSending(true);
     setNotice('');
     setMessages(historyForApi);
@@ -319,6 +382,8 @@ export default function Home() {
         },
         body: JSON.stringify({
           model,
+          mode,
+          attachments: previousAttachments,
           messages: historyForApi.map((m) => ({ role: m.role, content: m.content })),
         }),
       });
@@ -329,8 +394,7 @@ export default function Home() {
       const firstTitle = userText.slice(0, 55);
 
       let targetChatId = currentChatId;
-      let resolvedTitle =
-        chats.find((c) => c.id === currentChatId)?.title || firstTitle;
+      let resolvedTitle = chats.find((c) => c.id === currentChatId)?.title || firstTitle;
 
       if (!targetChatId) {
         const { data: createdChat, error: createChatError } = await supabase
@@ -389,13 +453,13 @@ export default function Home() {
       ]);
     } catch (err) {
       setMessages(previousMessages);
+      setAttachments(previousAttachments);
       setDraft((currentDraft) => (currentDraft.trim() ? currentDraft : userText));
       setNotice(getErrorMessage(err, 'Something went wrong while sending your message.'));
     } finally {
       setSending(false);
     }
   }
-
   const configured = Boolean(supabase);
   if (!configured) {
     return (
@@ -482,6 +546,7 @@ export default function Home() {
 
   const activeNotice = notice || apiConfig.error;
   const workspaceReady = !apiConfig.error && !modelsLoading && availableModels.length > 0;
+  const activeChatTitle = chats.find((c) => c.id === activeId)?.title || 'VAI Study Notes';
 
   return (
     <main className="flex h-screen overflow-hidden">
@@ -574,101 +639,167 @@ export default function Home() {
             )}
           </select>
         </header>
-        <div className="flex-1 overflow-y-auto px-4 py-8 md:px-10">
-          {messages.length === 0 ? (
-            <div className="mx-auto mt-10 max-w-2xl text-center">
-              <div className="mx-auto mb-5 grid h-16 w-16 place-items-center rounded-2xl border border-blue-400/20 bg-blue-500/10 text-blue-300">
-                <Sparkles size={30} />
+
+        {activeNotice && (
+          <div
+            role="alert"
+            className="mx-4 mt-3 flex items-start gap-2 rounded-xl border border-amber-400/30 bg-amber-500/10 px-4 py-2.5 text-sm text-amber-200 md:mx-7"
+          >
+            <AlertCircle size={16} className="mt-0.5 shrink-0 text-amber-300" />
+            <span className="flex-1">{activeNotice}</span>
+          </div>
+        )}
+
+        <div className="flex-1 space-y-4 overflow-y-auto px-4 py-5 md:px-7">
+          {messages.length === 0 && (
+            <div className="mx-auto mt-10 max-w-2xl rounded-2xl border border-white/10 bg-slate-900/60 p-6 text-slate-300">
+              <div className="flex items-center gap-2 text-lg font-semibold text-white">
+                <Sparkles className="text-blue-400" size={20} /> SPPU Study Pack & Exam Prep
               </div>
-              <p className="text-xs font-bold tracking-[.3em] text-blue-300">WELCOME TO DRM</p>
-              <h1 className="mt-4 text-3xl font-bold md:text-4xl">What are we learning today?</h1>
-              <p className="mt-4 text-slate-400">
-                Ask VAI to explain a concept, solve an academic question, or help plan your SPPU preparation.
+              <p className="mt-2 text-sm text-slate-400">
+                Syllabus, assignment, ya PYQ ki photo/PDF/DOCX upload karo—priority weightage, subtopic notes,
+                practice paper, aur YouTube lecture queries turant milenge.
               </p>
-              <div className="mt-8 grid gap-3 text-left sm:grid-cols-2">
-                <div className="rounded-xl border border-white/10 bg-white/[.03] p-4">
-                  <BookOpen className="mb-3 text-blue-300" />
-                  <div className="font-semibold">Concept explanations</div>
-                  <div className="mt-1 text-sm text-slate-500">Understand topics step by step.</div>
-                </div>
-                <div className="rounded-xl border border-white/10 bg-white/[.03] p-4">
-                  <BrainCircuit className="mb-3 text-blue-300" />
-                  <div className="font-semibold">Exam preparation</div>
-                  <div className="mt-1 text-sm text-slate-500">Practice questions and revision support.</div>
-                </div>
+              <div className="mt-4 flex flex-wrap gap-2 text-xs text-blue-200">
+                <span className="inline-flex items-center gap-1 rounded-lg bg-blue-500/10 px-2.5 py-1.5">
+                  <BookOpen size={13} /> Weightage & Notes
+                </span>
+                <span className="inline-flex items-center gap-1 rounded-lg bg-blue-500/10 px-2.5 py-1.5">
+                  <FileDown size={13} /> PDF Export
+                </span>
+                <span className="inline-flex items-center gap-1 rounded-lg bg-blue-500/10 px-2.5 py-1.5">
+                  <Youtube size={13} /> YouTube Search Links
+                </span>
               </div>
             </div>
-          ) : (
-            <div className="mx-auto max-w-3xl space-y-6">
-              {messages.map((m, i) => (
-                <div key={m.id ?? `${m.role}-${i}`} className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}>
-                  <div
-                    className={`max-w-[90%] whitespace-pre-wrap rounded-2xl px-5 py-4 text-sm leading-7 ${
-                      m.role === 'user'
-                        ? 'bg-blue-600 text-white'
-                        : 'border border-white/10 bg-slate-900 text-slate-200'
-                    }`}
-                  >
-                    <div className="mb-1 text-[10px] font-bold uppercase tracking-widest opacity-60">
-                      {m.role === 'user' ? 'You' : 'VAI'}
+          )}
+
+          {messages.map((m, idx) => {
+            const ytQueries = m.role === 'assistant' ? extractYouTubeQueries(m.content) : [];
+            return (
+              <div
+                key={m.id || idx}
+                className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}
+              >
+                <div
+                  className={`max-w-3xl rounded-2xl px-4 py-3 text-sm leading-relaxed ${
+                    m.role === 'user'
+                      ? 'bg-blue-600 text-white'
+                      : 'border border-white/10 bg-slate-900 text-slate-100'
+                  }`}
+                >
+                  <pre className="whitespace-pre-wrap break-words font-sans">{m.content}</pre>
+
+                  {m.role === 'assistant' && (
+                    <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-white/10 pt-2.5">
+                      <button
+                        type="button"
+                        onClick={() => exportNotesToPdf(activeChatTitle, m.content)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-blue-400/30 bg-blue-500/10 px-2.5 py-1 text-xs text-blue-200 hover:bg-blue-500/20"
+                      >
+                        <FileDown size={13} /> Download PDF
+                      </button>
+
+                      {ytQueries.map((q) => (
+                        <a
+                          key={q}
+                          href={buildYouTubeSearchUrl(q)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 rounded-lg border border-red-400/30 bg-red-500/10 px-2.5 py-1 text-xs text-red-200 hover:bg-red-500/20"
+                        >
+                          <Youtube size={13} /> {q}
+                        </a>
+                      ))}
                     </div>
-                    {m.content}
-                  </div>
+                  )}
                 </div>
-              ))}
-              {sending && <div className="text-sm text-blue-300">VAI is thinking…</div>}
+              </div>
+            );
+          })}
+
+          {sending && (
+            <div className="flex justify-start">
+              <div className="rounded-2xl border border-white/10 bg-slate-900 px-4 py-3 text-sm text-slate-400">
+                Generating study pack…
+              </div>
             </div>
           )}
         </div>
-        <div className="border-t border-white/10 p-4 md:px-10">
-          {activeNotice && (
-            <div
-              role="alert"
-              className="mx-auto mb-3 flex max-w-3xl items-start gap-2 rounded-xl border border-amber-400/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200"
-            >
-              <AlertCircle size={15} className="mt-0.5 shrink-0 text-amber-300" />
-              <span className="flex-1">{activeNotice}</span>
-              {notice && (
-                <button
-                  type="button"
-                  onClick={() => setNotice('')}
-                  aria-label="Dismiss error"
-                  className="text-amber-300 hover:text-amber-100"
+
+        <form onSubmit={sendMessage} className="border-t border-white/10 bg-[#080d1a] px-4 py-3 md:px-7">
+          <div className="mb-2 flex flex-wrap items-center gap-1.5">
+            {STUDY_MODES.map((item) => (
+              <button
+                key={item.value}
+                type="button"
+                onClick={() => setMode(item.value)}
+                className={`rounded-lg px-2.5 py-1 text-xs font-medium ${
+                  mode === item.value
+                    ? 'bg-blue-600 text-white'
+                    : 'border border-white/10 bg-slate-900 text-slate-300 hover:bg-slate-800'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+
+          {attachments.length > 0 && (
+            <div className="mb-2 flex flex-wrap gap-1.5">
+              {attachments.map((att, idx) => (
+                <span
+                  key={`${att.filename}-${idx}`}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-blue-400/30 bg-blue-500/10 px-2.5 py-1 text-xs text-blue-200"
                 >
-                  <X size={14} />
-                </button>
-              )}
+                  {att.filename}
+                  <button
+                    type="button"
+                    onClick={() => removeAttachment(idx)}
+                    aria-label={`Remove ${att.filename}`}
+                    className="hover:text-white"
+                  >
+                    <X size={12} />
+                  </button>
+                </span>
+              ))}
             </div>
           )}
-          <form
-            onSubmit={sendMessage}
-            className="mx-auto flex max-w-3xl items-end gap-3 rounded-2xl border border-white/10 bg-slate-900 p-3 focus-within:border-blue-400/50"
-          >
-            <textarea
+
+          <div className="flex items-center gap-2">
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept="image/*,.pdf,.docx,.txt,.md,.csv"
+              onChange={handleFileSelect}
+              className="hidden"
+            />
+            <button
+              type="button"
+              disabled={sending}
+              onClick={() => fileInputRef.current?.click()}
+              title="Upload syllabus/assignment photo, PDF, DOCX, or TXT"
+              className="rounded-xl border border-white/10 bg-slate-900 p-3 text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-50"
+            >
+              <Paperclip size={18} />
+            </button>
+            <input
+              type="text"
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                  e.preventDefault();
-                  void sendMessage(e);
-                }
-              }}
-              rows={1}
-              placeholder="Message VAI…"
-              className="max-h-36 min-h-10 flex-1 resize-y bg-transparent px-2 py-2 text-sm outline-none placeholder:text-slate-500"
+              placeholder="Ask a topic or upload syllabus/assignment photo & file…"
+              className="flex-1 rounded-xl border border-white/10 bg-slate-900 px-4 py-3 text-sm outline-none focus:border-blue-400"
             />
             <button
               type="submit"
-              disabled={sending || !draft.trim() || !model}
-              className="rounded-xl bg-blue-600 p-3 text-white hover:bg-blue-500 disabled:opacity-40"
+              disabled={sending || (!draft.trim() && attachments.length === 0)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-3 text-sm font-semibold hover:bg-blue-500 disabled:opacity-50"
             >
-              <Send size={17} />
+              <Send size={16} /> <span className="hidden sm:inline">Send</span>
             </button>
-          </form>
-          <div className="mx-auto mt-2 max-w-3xl text-center text-[10px] text-slate-600">
-            AI responses can contain errors. Verify important academic information.
           </div>
-        </div>
+        </form>
       </section>
     </main>
   );
