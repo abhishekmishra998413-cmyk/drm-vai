@@ -6,6 +6,7 @@ SYSTEM_PROMPT = (
     "You are VAI, a precise and supportive academic assistant for SPPU engineering students. "
     "Explain concepts clearly, show steps for calculations, and state uncertainty when needed."
 )
+
 STUDY_MASTER_PROMPT = (
     "You are VAI, an academic study assistant for engineering students. "
     "When a user shares a syllabus (image or text), previous year questions (PYQs), "
@@ -23,9 +24,18 @@ STUDY_MASTER_PROMPT = (
 )
 
 STUDY_KEYWORDS = (
-    "syllabus", "pyq", "previous year", "notes", "note",
-    "practice paper", "question paper", "imp topics", "important topics", "exam"
+    "syllabus",
+    "pyq",
+    "previous year",
+    "notes",
+    "note",
+    "practice paper",
+    "question paper",
+    "imp topics",
+    "important topics",
+    "exam",
 )
+
 
 def _select_system_prompt(messages: list[dict]) -> str:
     latest_text = ""
@@ -83,14 +93,16 @@ async def generate(provider: str, model: str, messages: list[dict]) -> str:
             detail=f"{provider.title()} API key is not configured on the backend.",
         )
 
+    system_prompt = _select_system_prompt(messages)
+
     async with httpx.AsyncClient(timeout=90) as client:
         try:
             if provider == "openai":
                 openai_payload: dict = {
                     "model": model,
-                    "messages": [{"role": "system", "content": SYSTEM_PROMPT}, *messages],
+                    "messages": [{"role": "system", "content": system_prompt}, *messages],
                 }
-                # GPT-6 reasoning-tier models reject legacy sampling params like temperature.
+                # GPT-5 reasoning-tier models reject legacy sampling params like temperature.
                 if model.startswith("gpt-4"):
                     openai_payload["temperature"] = 0.4
 
@@ -107,13 +119,22 @@ async def generate(provider: str, model: str, messages: list[dict]) -> str:
                     )
                 choices = data.get("choices")
                 if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-                    raise HTTPException(status_code=502, detail="OpenAI returned no completion choices.")
+                    raise HTTPException(
+                        status_code=502,
+                        detail="OpenAI returned no completion choices.",
+                    )
                 message = choices[0].get("message")
                 if not isinstance(message, dict):
-                    raise HTTPException(status_code=502, detail="OpenAI returned an invalid message object.")
+                    raise HTTPException(
+                        status_code=502,
+                        detail="OpenAI returned an invalid message object.",
+                    )
                 content = message.get("content")
                 if not isinstance(content, str) or not content.strip():
-                    raise HTTPException(status_code=502, detail="OpenAI returned an empty response.")
+                    raise HTTPException(
+                        status_code=502,
+                        detail="OpenAI returned an empty response.",
+                    )
                 return content
 
             if provider == "gemini":
@@ -125,7 +146,7 @@ async def generate(provider: str, model: str, messages: list[dict]) -> str:
                     for m in messages
                 ]
                 gemini_payload: dict = {
-                    "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+                    "systemInstruction": {"parts": [{"text": system_prompt}]},
                     "contents": contents,
                 }
                 # Gemini 4 deprecates/rejects custom temperature in generationConfig.
@@ -156,7 +177,7 @@ async def generate(provider: str, model: str, messages: list[dict]) -> str:
                             status_code=502,
                             detail=f"Gemini blocked the prompt ({block_reason}).",
                         )
-                    raise HTTPException(status_code=502, detail="Gemini returned no response candidates.")
+                    raise HTTPException(status_code=502, detail="Gemini returned no response candidate.")
 
                 candidate = candidates[0]
                 content = candidate.get("content")
@@ -193,32 +214,10 @@ async def generate(provider: str, model: str, messages: list[dict]) -> str:
                 json={
                     "model": model,
                     "max_tokens": 4096,
-                    "system": SYSTEM_PROMPT,
+                    "system": system_prompt,
                     "messages": messages,
                 },
             )
             data = _parse_json_response(r, "anthropic")
             if r.status_code >= 400:
-                raise HTTPException(
-                    status_code=502,
-                    detail=_extract_error_message(data, "Anthropic request failed."),
-                )
-            blocks = data.get("content")
-            if not isinstance(blocks, list):
-                raise HTTPException(status_code=502, detail="Anthropic returned an unexpected response.")
-            text = "".join(
-                b.get("text", "")
-                for b in blocks
-                if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
-            )
-            if not text.strip():
-                raise HTTPException(status_code=502, detail="Anthropic returned an empty response.")
-            return text
-        except httpx.TimeoutException:
-            raise HTTPException(status_code=504, detail="The AI provider took too long to respond.")
-        except httpx.HTTPError:
-            raise HTTPException(status_code=502, detail="Could not reach the AI provider.")
-        except HTTPException:
-            raise
-        except (KeyError, IndexError, TypeError, AttributeError):
-            raise HTTPException(status_code=502, detail="The AI provider returned an unexpected response.")
+                raise HTTPException
