@@ -1,36 +1,25 @@
 from typing import Literal
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field
 
 
-class Message(BaseModel):
-    role: Literal["user", "assistant"]
-    content: str = Field(min_length=1, max_length=20000)
-
-    @field_validator("content")
-    @classmethod
-    def content_must_not_be_blank(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("Message content cannot be blank.")
-        return value
+class Attachment(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=255)
+    mime_type: str = Field(..., min_length=1, max_length=120)
+    content_base64: str = Field(..., min_length=1)
 
 
-class ChatRequest(BaseModel):
-    model: str = Field(min_length=3, max_length=120)
-    messages: list[Message] = Field(min_length=1, max_length=40)
+class ChatMessage(BaseModel):
+    role: Literal["user", "assistant", "system"]
+    content: str = Field("", max_length=30000)
 
 
-class ChatResponse(BaseModel):
-    answer: str
-    provider: str
-    model: str
+class GenerateRequest(BaseModel):
+    provider: str = Field(..., min_length=1)
+    model: str = Field(..., min_length=1)
+    messages: list[ChatMessage] = Field(..., min_length=1)
+    attachments: list[Attachment] = Field(default_factory=list)
+    mode: Literal["full", "quick", "notes_pdf", "paper", "youtube"] = "full"
 
 
-class ModelOption(BaseModel):
-    value: str
-    provider: str
-    model: str
-    label: str
-
-
-class ModelsResponse(BaseModel):
-    models: list[ModelOption]
+class GenerateResponse(BaseModel):
+    reply: str
